@@ -10,7 +10,10 @@ name: Mac
 # Quando roda:
 # - Release publicado (o Windows sai com app/scripts/publicar-release.mjs): acha no ramo de produção o
 #   código da mesma versão, monta, testa e anexa .dmg + .blockmap + latest-mac.yml.
-# - Manual (Actions > Mac > Run workflow): informe a versão; sem marcar "publicar", só monta e testa.
+# - Repescagem (a cada 6 h): se a versão mais nova publicada tem Windows e ainda não tem Mac (ex.: a
+#   montagem caiu por falta de Mac livre no GitHub), monta e anexa. Para depois de 3 falhas na mesma versão.
+# - Manual (Actions > Mac > Run workflow): informe a versão, ou deixe vazio para a repescagem; sem marcar
+#   "publicar", só monta e testa.
 #
 # Assinatura: sem MAC_CSC_LINK, ad-hoc. Na 1ª abertura o Mac mostra o aviso de segurança (Ajustes >
 # Privacidade e Segurança > "Abrir mesmo assim") e o app não se atualiza sozinho: "Baixar no navegador"
@@ -20,49 +23,116 @@ name: Mac
 on:
   release:
     types: [published]
+  schedule:
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       versao:
-        description: "Versão (ex.: 0.18.102)"
-        required: true
+        description: "Versão (ex.: 0.18.102). Vazio: a mais nova que ainda não tem Mac"
+        required: false
       publicar:
         description: "Anexar ao Release v<versão> (desmarcado: só monta e testa)"
         type: boolean
         default: false
 
-concurrency:
-  group: mac-${{ github.event.release.tag_name || inputs.versao }}
-  cancel-in-progress: false
-
 permissions:
-  contents: write
+  contents: read
 
 env:
   RAMO_PRODUCAO: deploy/caramel-api-social
 
 jobs:
-  mac:
-    name: Montar, testar e anexar
-    # macos-15 é Apple Silicon; o Intel sai do mesmo Mac (preparar-nativos.cjs recompila por arquitetura)
-    # e é aberto pelo Rosetta no teste.
-    runs-on: macos-15
-    timeout-minutes: 90
+  # Conferência rápida (Linux): qual versão montar e se precisa montar.
+  conferir:
+    name: Conferir a versão
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      versao: ${{ steps.v.outputs.versao }}
+      publicar: ${{ steps.v.outputs.publicar }}
+      montar: ${{ steps.v.outputs.montar }}
     steps:
       - name: Versão
-        id: versao
+        id: v
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
           ENTRADA: ${{ inputs.versao }}
           EVENTO: ${{ github.event_name }}
           PUBLICAR: ${{ inputs.publicar }}
+          ESTE_RUN: ${{ github.run_id }}
         run: |
+          set -euo pipefail
+          montar=true
           v="${TAG:-$ENTRADA}"; v="${v#v}"
+          if [ -n "$v" ]; then
+            publicar=false
+            if [ "$EVENTO" = release ] || [ "$PUBLICAR" = true ]; then publicar=true; fi
+          else
+            # Repescagem: a versão mais nova publicada, se já tem o Windows (latest.yml) e não tem o Mac.
+            publicar=true
+            if [ "$EVENTO" = workflow_dispatch ] && [ "$PUBLICAR" != true ]; then publicar=false; fi
+            rel="$(gh api "repos/$REPO/releases?per_page=20" --jq '
+              [.[] | select((.draft | not) and (.prerelease | not))
+                   | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+              | (sort_by(.tag_name | ltrimstr("v") | split(".") | map(tonumber)) | last) // empty
+              | [.tag_name, .published_at,
+                 (any(.assets[]; .name == "latest.yml") | tostring),
+                 (any(.assets[]; .name == "latest-mac.yml") | tostring)] | @tsv')"
+            if [ -z "$rel" ]; then
+              echo "Nenhum Release publicado."
+              echo "montar=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            IFS=$'\t' read -r tag publicado tem_win tem_mac <<< "$rel"
+            v="${tag#v}"
+            # Montagem em andamento (desta ou de outra versão): deixa terminar; a próxima olhada confere.
+            ativos="$(gh api "repos/$REPO/actions/workflows/mac.yml/runs?per_page=30" \
+              --jq "[.workflow_runs[] | select(.id != $ESTE_RUN and .status != \"completed\")] | length")"
+            falhas="$(gh api "repos/$REPO/actions/workflows/mac.yml/runs?per_page=50&created=%3E%3D$publicado" \
+              --jq '[.workflow_runs[] | select(.conclusion == "failure")] | length')"
+            echo "Mais nova: v$v (publicada $publicado) · Windows: $tem_win · Mac: $tem_mac · em andamento: $ativos · falhas desde então: $falhas"
+            if [ "$tem_win" != true ] || [ "$tem_mac" = true ]; then
+              echo "Nada a repescar."; montar=false
+            elif [ "$ativos" -gt 0 ]; then
+              echo "Outra montagem do Mac está em andamento; fica para a próxima olhada."; montar=false
+            elif [ "$EVENTO" = schedule ] && [ "$falhas" -ge 3 ]; then
+              echo "::warning::A v$v falhou $falhas vezes desde a publicação: a repescagem parou. Veja o último erro e rode à mão."
+              montar=false
+            fi
+          fi
           if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Versão inválida: '$v'"; exit 1; fi
-          publicar=false
-          if [ "$EVENTO" = release ] || [ "$PUBLICAR" = true ]; then publicar=true; fi
           echo "versao=$v" >> "$GITHUB_OUTPUT"
           echo "publicar=$publicar" >> "$GITHUB_OUTPUT"
-          echo "Versão $v · publicar: $publicar"
+          echo "montar=$montar" >> "$GITHUB_OUTPUT"
+          echo "Versão $v · montar: $montar · publicar: $publicar"
+
+  mac:
+    name: Montar, testar e anexar
+    needs: conferir
+    if: needs.conferir.outputs.montar == 'true'
+    # macos-15 é Apple Silicon; o Intel sai do mesmo Mac (preparar-nativos.cjs recompila por arquitetura)
+    # e é aberto pelo Rosetta no teste.
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    concurrency:
+      group: mac-${{ needs.conferir.outputs.versao }}
+      cancel-in-progress: false
+    steps:
+      - name: Versão
+        id: versao
+        env:
+          VERSAO: ${{ needs.conferir.outputs.versao }}
+          PUBLICAR: ${{ needs.conferir.outputs.publicar }}
+        run: |
+          echo "versao=$VERSAO" >> "$GITHUB_OUTPUT"
+          echo "publicar=$PUBLICAR" >> "$GITHUB_OUTPUT"
+          echo "Versão $VERSAO · publicar: $PUBLICAR"
 
       - name: Código do Caramel (só leitura)
         uses: actions/checkout@v6
