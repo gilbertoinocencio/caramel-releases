@@ -1,0 +1,313 @@
+name: Mac
+
+# Monta o Caramelo Desktop para Mac (chip Apple e Intel), testa se abre e anexa ao Release que o Windows
+# acabou de publicar. Mora neste repositório público porque aqui o Mac do GitHub não gasta cota.
+#
+# O código vem do repositório privado gilbertoinocencio/Caramel por uma chave SÓ DE LEITURA (deploy key
+# "Montagem do Mac", guardada aqui no segredo CARAMEL_CODIGO_SSH). Os arquivos são anexados com o token
+# deste próprio repositório.
+#
+# Quando roda:
+# - Release publicado (o Windows sai com app/scripts/publicar-release.mjs): acha no ramo de produção o
+#   código da mesma versão, monta, testa e anexa .dmg + .blockmap + latest-mac.yml.
+# - Manual (Actions > Mac > Run workflow): informe a versão; sem marcar "publicar", só monta e testa.
+#
+# Assinatura: sem MAC_CSC_LINK, ad-hoc. Na 1ª abertura o Mac mostra o aviso de segurança (Ajustes >
+# Privacidade e Segurança > "Abrir mesmo assim") e o app não se atualiza sozinho: "Baixar no navegador"
+# abre o .dmg novo. Com MAC_CSC_LINK + MAC_CSC_KEY_PASSWORD (Developer ID Application, .p12 em base64) e
+# APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID neste repositório: assina e notariza.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: "Versão (ex.: 0.18.102)"
+        required: true
+      publicar:
+        description: "Anexar ao Release v<versão> (desmarcado: só monta e testa)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: mac-${{ github.event.release.tag_name || inputs.versao }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  RAMO_PRODUCAO: deploy/caramel-api-social
+
+jobs:
+  mac:
+    name: Montar, testar e anexar
+    # macos-15 é Apple Silicon; o Intel sai do mesmo Mac (preparar-nativos.cjs recompila por arquitetura)
+    # e é aberto pelo Rosetta no teste.
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Versão
+        id: versao
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          ENTRADA: ${{ inputs.versao }}
+          EVENTO: ${{ github.event_name }}
+          PUBLICAR: ${{ inputs.publicar }}
+        run: |
+          v="${TAG:-$ENTRADA}"; v="${v#v}"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Versão inválida: '$v'"; exit 1; fi
+          publicar=false
+          if [ "$EVENTO" = release ] || [ "$PUBLICAR" = true ]; then publicar=true; fi
+          echo "versao=$v" >> "$GITHUB_OUTPUT"
+          echo "publicar=$publicar" >> "$GITHUB_OUTPUT"
+          echo "Versão $v · publicar: $publicar"
+
+      - name: Código do Caramel (só leitura)
+        uses: actions/checkout@v6
+        with:
+          repository: gilbertoinocencio/Caramel
+          ssh-key: ${{ secrets.CARAMEL_CODIGO_SSH }}
+          ref: ${{ env.RAMO_PRODUCAO }}
+          fetch-depth: 0
+          filter: blob:none
+
+      # O Release usa a versão de app/package.json. Pega o commit mais novo da produção com essa versão.
+      - name: Achar o código da versão
+        env:
+          VERSAO: ${{ steps.versao.outputs.versao }}
+        run: |
+          set -euo pipefail
+          versao_em() {
+            git show "$1:app/package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).version))"
+          }
+          achar() {
+            local anterior="" c antes
+            for c in $(git rev-list --first-parent -n 80 "origin/$RAMO_PRODUCAO" -- app/package.json); do
+              if [ "$(versao_em "$c" || true)" = "$VERSAO" ]; then
+                # Ninguém mudou a versão depois: vale o topo do ramo. Senão, o commit logo antes da troca.
+                if [ -z "$anterior" ]; then git rev-parse "origin/$RAMO_PRODUCAO"; return; fi
+                antes="$(git rev-parse "$anterior^1")"
+                if [ "$(versao_em "$antes" || true)" = "$VERSAO" ]; then echo "$antes"; else echo "$c"; fi
+                return
+              fi
+              anterior="$c"
+            done
+          }
+          # O Release pode sair antes do push do código: espera até 20 min.
+          commit=""
+          for i in $(seq 1 20); do
+            commit="$(achar || true)"
+            [ -n "$commit" ] && break
+            echo "A versão $VERSAO ainda não está em $RAMO_PRODUCAO; nova olhada em 1 min ($i/20)."
+            sleep 60
+            git fetch -q origin "+refs/heads/$RAMO_PRODUCAO:refs/remotes/origin/$RAMO_PRODUCAO"
+          done
+          if [ -z "$commit" ]; then echo "::error::Não achei a versão $VERSAO no ramo $RAMO_PRODUCAO."; exit 1; fi
+          git checkout -q --detach "$commit"
+          git log -1 --format='Código: %h %s (%ci)'
+          atual="$(node -p "require('./app/package.json').version")"
+          if [ "$atual" != "$VERSAO" ]; then echo "::error::app/package.json está em $atual, não em $VERSAO."; exit 1; fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            app/package-lock.json
+            clients/web/package-lock.json
+
+      # A tela compartilhada vem de clients/web; o postinstall do app recompila os nativos para o Electron.
+      - name: Dependências (web compartilhada + desktop)
+        run: |
+          (cd clients/web && npm ci)
+          (cd app && npm ci)
+
+      # O npm só baixa o binário do chip deste Mac (arm64). Sem o par x64 dos pacotes nativos opcionais
+      # (ex.: @napi-rs/canvas, do leitor de PDF), a versão Intel para na largada com "DOMMatrix is not defined".
+      # Baixa a versão exata do package-lock e confere a integridade antes de pôr em node_modules.
+      - name: Peças nativas da versão Intel
+        working-directory: app
+        run: |
+          node <<'EOF'
+          const fs = require('fs'), path = require('path'), crypto = require('crypto')
+          const { execFileSync } = require('child_process')
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'))
+          let total = 0
+          for (const [pasta, p] of Object.entries(lock.packages)) {
+            if (!pasta || p.dev || !(p.os || []).includes('darwin') || !(p.cpu || []).includes('x64')) continue
+            if (fs.existsSync(path.join(pasta, 'package.json'))) continue
+            const nome = pasta.split('node_modules/').pop()
+            const saida = execFileSync('npm', ['pack', `${nome}@${p.version}`, '--silent', '--pack-destination', '/tmp'], { encoding: 'utf8' })
+            const tgz = path.join('/tmp', saida.trim().split('\n').pop())
+            const [alg, esperado] = p.integrity.split(/-(.*)/s)
+            if (crypto.createHash(alg).update(fs.readFileSync(tgz)).digest('base64') !== esperado) {
+              throw new Error(`Integridade não bate com o package-lock: ${nome}@${p.version}`)
+            }
+            fs.mkdirSync(pasta, { recursive: true })
+            execFileSync('tar', ['-xzf', tgz, '-C', pasta, '--strip-components=1'])
+            console.log(`Intel: ${nome}@${p.version}`)
+            total++
+          }
+          console.log(`${total} peça(s) da versão Intel adicionada(s).`)
+          EOF
+
+      # Os testes completos do app rodam no ci.yml do Caramel (Windows); aqui, só os do Mac.
+      - name: Testes do Mac
+        working-directory: app
+        run: |
+          testes=""
+          for t in src/main/macAssinatura.test.ts src/main/ipc/updaterIpc.test.ts; do [ -f "$t" ] && testes="$testes $t"; done
+          if [ -n "$testes" ]; then npx vitest run $testes; else echo "Sem testes do Mac nesta versão."; fi
+
+      - name: Montar instaladores (Apple Silicon + Intel)
+        working-directory: app
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          node scripts/limpar-dist.mjs
+          npx electron-vite build
+          if [ -n "$CSC_LINK" ]; then
+            echo "Assinando com o certificado Developer ID da Apple."
+            npx electron-builder --mac --publish never
+          else
+            echo "::warning::Sem certificado da Apple: assinatura ad-hoc (o Mac mostra o aviso de segurança na 1ª abertura)."
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac --publish never --config.mac.identity=-
+          fi
+          ls -la dist
+
+      # O que quebra no Mac e não aparece no Windows: assinatura inválida ("app danificado"), módulo nativo
+      # da arquitetura errada (SQLite, terminal, PDF) e o app morrer na largada ou abrir sem janela.
+      - name: Teste de fumaça
+        working-directory: app
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/telas
+          # PDF de 1 página com texto, lido pelo mesmo pacote dos anexos do Chat (app/src/main/ipc/anexosIpc.ts).
+          cat > /tmp/teste-pdf.cjs <<'EOF'
+          const { PDFParse } = require(process.argv[2])
+          const corpo = 'BT /F1 18 Tf 10 20 Td (Caramelo PDF ok) Tj ET'
+          const objs = [
+            '<</Type/Catalog/Pages 2 0 R>>',
+            '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+            '<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 50]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>',
+            `<</Length ${corpo.length}>>\nstream\n${corpo}\nendstream`,
+            '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>'
+          ]
+          let pdf = '%PDF-1.4\n'
+          const pos = []
+          objs.forEach((o, i) => { pos.push(pdf.length); pdf += `${i + 1} 0 obj\n${o}\nendobj\n` })
+          const xref = pdf.length
+          pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + pos.map((p) => String(p).padStart(10, '0') + ' 00000 n \n').join('')
+          pdf += `trailer\n<</Size ${objs.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`
+          const leitor = new PDFParse({ data: Buffer.from(pdf, 'latin1') })
+          leitor.getText()
+            .then((r) => { if (!r.text.includes('Caramelo PDF ok')) throw new Error('texto não saiu'); console.log('pdf ok') })
+            .catch((e) => { console.error('pdf falhou:', e && e.message); process.exitCode = 1 })
+            .finally(() => leitor.destroy())
+          EOF
+          # Confere a arquitetura de um binário (arm64 ou x86_64). Com "opcional", pula se o arquivo não existir.
+          conferir_arq() {
+            if [ ! -f "$1" ]; then
+              [ "${3:-}" = opcional ] && return 0
+              echo "::error::Não achei $1."; exit 1
+            fi
+            local tem; tem="$(lipo -archs "$1")"
+            echo "$(basename "$1"): $tem"
+            case " $tem " in *" $2 "*) ;; *) echo "::error::$1 é $tem; o esperado era $2."; exit 1 ;; esac
+          }
+          testar() {
+            # Caminho absoluto: o require() trata "dist/..." como nome de pacote, não como pasta.
+            local arq="$1" app="$PWD/$2" prefixo="${3:-}"
+            local bin="$app/Contents/MacOS/Caramelo"
+            local soltos="$app/Contents/Resources/app.asar.unpacked/node_modules"
+            # Carrega pelo app.asar, como o app faz: o Electron busca o .node na pasta unpacked e as
+            # dependências JS (ex.: bindings do SQLite) ficam dentro do asar.
+            local mods="$app/Contents/Resources/app.asar/node_modules"
+            echo "== $arq: $app"
+            codesign --verify --deep --strict "$app"
+            codesign -dv "$app" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|Runtime)" || true
+            local esperado=arm64; [ "$arq" = x64 ] && esperado=x86_64
+            conferir_arq "$bin" "$esperado"
+            conferir_arq "$soltos/better-sqlite3/build/Release/better_sqlite3.node" "$esperado"
+            conferir_arq "$soltos/node-pty/build/Release/pty.node" "$esperado" opcional
+            ELECTRON_RUN_AS_NODE=1 $prefixo "$bin" -e "const D=require(process.argv[1]);const db=new D(':memory:');console.log('sqlite ok',db.prepare('select sqlite_version() v').get().v)" "$mods/better-sqlite3"
+            ELECTRON_RUN_AS_NODE=1 $prefixo "$bin" -e "const p=require(process.argv[1]).spawn('/bin/echo',['pty ok'],{});p.onData(d=>process.stdout.write(d));p.onExit(()=>process.exit(0));setTimeout(()=>process.exit(3),15000)" "$mods/node-pty"
+            ELECTRON_RUN_AS_NODE=1 $prefixo "$bin" /tmp/teste-pdf.cjs "$mods/pdf-parse"
+            # Abre de verdade e confere que continua de pé depois de 60 s.
+            $prefixo "$bin" > "/tmp/caramelo-$arq.log" 2>&1 &
+            local pid=$!
+            sleep 25
+            # Foto da tela do Mac com o app aberto, para conferir a janela sem alugar um Mac.
+            screencapture -x "/tmp/telas/caramelo-$arq.png" || echo "::warning::Não deu para fotografar a tela ($arq)."
+            # Segunda foto: o Intel roda emulado (Rosetta) aqui e pode demorar mais para desenhar a tela.
+            sleep 35
+            screencapture -x "/tmp/telas/caramelo-$arq-60s.png" || echo "::warning::Não deu para fotografar a tela ($arq, 60 s)."
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::O app ($arq) fechou sozinho na largada."
+              cat "/tmp/caramelo-$arq.log"
+              exit 1
+            fi
+            # Erro na largada do Electron deixa o processo vivo atrás de um aviso, sem janela: sem o
+            # processo "Renderer", a tela do app nunca abriu.
+            if ! pgrep -f "$app/Contents/Frameworks/Caramelo Helper \(Renderer\)" > /dev/null; then
+              echo "::error::O app ($arq) abriu sem janela (erro na largada). Veja a foto em telas-mac."
+              pgrep -fl Caramelo || true
+              cat "/tmp/caramelo-$arq.log"
+              kill "$pid" 2>/dev/null || true
+              exit 1
+            fi
+            kill "$pid"; wait "$pid" 2>/dev/null || true
+            sleep 2
+            tail -n 40 "/tmp/caramelo-$arq.log" || true
+            echo "$arq ok"
+          }
+          testar arm64 dist/mac-arm64/Caramelo.app
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            testar x64 dist/mac/Caramelo.app "arch -x86_64"
+          else
+            echo "::warning::Sem Rosetta neste Mac: a versão Intel foi montada mas não aberta; só confiro a arquitetura."
+            intel="$PWD/dist/mac/Caramelo.app"
+            conferir_arq "$intel/Contents/MacOS/Caramelo" x86_64
+            conferir_arq "$intel/Contents/Resources/app.asar.unpacked/node_modules/better-sqlite3/build/Release/better_sqlite3.node" x86_64
+            conferir_arq "$intel/Contents/Resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" x86_64 opcional
+          fi
+
+      - name: Guardar fotos da tela e registros
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: telas-mac-${{ steps.versao.outputs.versao }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            /tmp/telas/*.png
+            /tmp/caramelo-*.log
+
+      # .zip fica de fora: só serve para a atualização automática, que o Mac sem assinatura da Apple não usa.
+      - name: Anexar ao Release
+        if: steps.versao.outputs.publicar == 'true'
+        working-directory: app/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSAO: ${{ steps.versao.outputs.versao }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "v$VERSAO" --repo "$REPO" --json isDraft -q .isDraft 2>/dev/null || echo falta)" != false ]; then
+            echo "::error::O Release v$VERSAO não existe ou ainda é rascunho: publique o Windows antes."
+            exit 1
+          fi
+          grep -qx "version: $VERSAO" latest-mac.yml || { echo "::error::latest-mac.yml não é da versão $VERSAO."; exit 1; }
+          gh release upload "v$VERSAO" --repo "$REPO" --clobber \
+            "Caramelo-$VERSAO-arm64.dmg" "Caramelo-$VERSAO-x64.dmg" \
+            "Caramelo-$VERSAO-arm64.dmg.blockmap" "Caramelo-$VERSAO-x64.dmg.blockmap"
+          # Por último: é o que faz o app do Mac enxergar a versão nova.
+          gh release upload "v$VERSAO" --repo "$REPO" --clobber latest-mac.yml
+          gh release view "v$VERSAO" --repo "$REPO" --json assets -q '.assets[] | "\(.name) \(.size)"'
