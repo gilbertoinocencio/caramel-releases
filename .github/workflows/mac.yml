@@ -10,8 +10,12 @@ name: Mac
 # Quando roda:
 # - Release publicado (o Windows sai com app/scripts/publicar-release.mjs): acha no ramo de produção o
 #   código da mesma versão, monta, testa e anexa .dmg + .blockmap + latest-mac.yml.
+# - Sem Mac livre: o GitHub cancela a montagem em ~15 min ("not acquired by Runner"). O job "repetir"
+#   espera 30 min e dispara a mesma versão de novo, até 3 tentativas no total (não vale para a repescagem,
+#   que já é a nova tentativa, nem para cancelamento manual).
 # - Repescagem (a cada 6 h): se a versão mais nova publicada tem Windows e ainda não tem Mac (ex.: a
-#   montagem caiu por falta de Mac livre no GitHub), monta e anexa. Para depois de 3 falhas na mesma versão.
+#   montagem caiu por falta de Mac livre no GitHub), monta e anexa. Para depois de 3 falhas de verdade na
+#   mesma versão (falta de Mac livre não conta).
 # - Manual (Actions > Mac > Run workflow): informe a versão, ou deixe vazio para a repescagem; sem marcar
 #   "publicar", só monta e testa.
 #
@@ -34,6 +38,9 @@ on:
         description: "Anexar ao Release v<versão> (desmarcado: só monta e testa)"
         type: boolean
         default: false
+      tentativa:
+        description: "Uso interno (nova tentativa sem Mac livre). Deixe vazio"
+        required: false
 
 permissions:
   contents: read
@@ -54,6 +61,7 @@ jobs:
       versao: ${{ steps.v.outputs.versao }}
       publicar: ${{ steps.v.outputs.publicar }}
       montar: ${{ steps.v.outputs.montar }}
+      tentativa: ${{ steps.v.outputs.tentativa }}
     steps:
       - name: Versão
         id: v
@@ -64,10 +72,13 @@ jobs:
           ENTRADA: ${{ inputs.versao }}
           EVENTO: ${{ github.event_name }}
           PUBLICAR: ${{ inputs.publicar }}
+          TENTATIVA: ${{ inputs.tentativa }}
           ESTE_RUN: ${{ github.run_id }}
         run: |
           set -euo pipefail
           montar=true
+          tentativa="${TENTATIVA:-1}"
+          [[ "$tentativa" =~ ^[1-9]$ ]] || tentativa=1
           v="${TAG:-$ENTRADA}"; v="${v#v}"
           if [ -n "$v" ]; then
             publicar=false
@@ -92,8 +103,14 @@ jobs:
             # Montagem em andamento (desta ou de outra versão): deixa terminar; a próxima olhada confere.
             ativos="$(gh api "repos/$REPO/actions/workflows/mac.yml/runs?per_page=30" \
               --jq "[.workflow_runs[] | select(.id != $ESTE_RUN and .status != \"completed\")] | length")"
-            falhas="$(gh api "repos/$REPO/actions/workflows/mac.yml/runs?per_page=50&created=%3E%3D$publicado" \
-              --jq '[.workflow_runs[] | select(.conclusion == "failure")] | length')"
+            # Falha de verdade = a montagem chegou a rodar num Mac. Falta de Mac livre não conta.
+            falhas=0
+            for run in $(gh api "repos/$REPO/actions/workflows/mac.yml/runs?per_page=50&created=%3E%3D$publicado" \
+              --jq '.workflow_runs[] | select(.conclusion == "failure") | .id'); do
+              rodou="$(gh api "repos/$REPO/actions/runs/$run/jobs" \
+                --jq '[.jobs[] | select(.name == "Montar, testar e anexar" and (.runner_name // "") != "")] | length')"
+              if [ "$rodou" -gt 0 ]; then falhas=$((falhas + 1)); fi
+            done
             echo "Mais nova: v$v (publicada $publicado) · Windows: $tem_win · Mac: $tem_mac · em andamento: $ativos · falhas desde então: $falhas"
             if [ "$tem_win" != true ] || [ "$tem_mac" = true ]; then
               echo "Nada a repescar."; montar=false
@@ -108,7 +125,8 @@ jobs:
           echo "versao=$v" >> "$GITHUB_OUTPUT"
           echo "publicar=$publicar" >> "$GITHUB_OUTPUT"
           echo "montar=$montar" >> "$GITHUB_OUTPUT"
-          echo "Versão $v · montar: $montar · publicar: $publicar"
+          echo "tentativa=$tentativa" >> "$GITHUB_OUTPUT"
+          echo "Versão $v · montar: $montar · publicar: $publicar · tentativa: $tentativa"
 
   mac:
     name: Montar, testar e anexar
@@ -381,3 +399,54 @@ jobs:
           # Por último: é o que faz o app do Mac enxergar a versão nova.
           gh release upload "v$VERSAO" --repo "$REPO" --clobber latest-mac.yml
           gh release view "v$VERSAO" --repo "$REPO" --json assets -q '.assets[] | "\(.name) \(.size)"'
+
+  # Sem Mac livre, o GitHub cancela a montagem sem ela ter rodado. Espera 30 min e dispara a mesma versão de
+  # novo, até 3 tentativas. Se a montagem rodou num Mac e falhou, não repete: é erro de verdade, e a
+  # repescagem de 6 h cuida. A repescagem também não dispara esta repetição (ela já é a nova tentativa).
+  repetir:
+    name: Tentar de novo sem Mac livre
+    needs: [conferir, mac]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'schedule'
+      && needs.conferir.outputs.montar == 'true' && needs.conferir.outputs.publicar == 'true'
+      && needs.mac.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Esperar e disparar de novo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ESTE_RUN: ${{ github.run_id }}
+          RAMO: ${{ github.event.repository.default_branch }}
+          VERSAO: ${{ needs.conferir.outputs.versao }}
+          TENTATIVA: ${{ needs.conferir.outputs.tentativa }}
+          ESPERA_MIN: "30"
+        run: |
+          set -euo pipefail
+          sem_mac="$(gh api "repos/$REPO/actions/runs/$ESTE_RUN/jobs" \
+            --jq '[.jobs[] | select(.name == "Montar, testar e anexar" and .conclusion == "cancelled" and (.runner_name // "") == "")] | length')"
+          if [ "$sem_mac" -eq 0 ]; then
+            echo "A montagem chegou a rodar num Mac: não é falta de Mac livre, não repito."
+            exit 0
+          fi
+          if [ "$TENTATIVA" -ge 3 ]; then
+            echo "::warning::A v$VERSAO ficou sem Mac livre em $TENTATIVA tentativas. A repescagem de 6 h continua tentando."
+            exit 0
+          fi
+          echo "Sem Mac livre no GitHub (tentativa $TENTATIVA de 3). Nova tentativa em $ESPERA_MIN min."
+          sleep $((ESPERA_MIN * 60))
+          rel="$(gh api "repos/$REPO/releases?per_page=20" --jq '
+            [.[] | select((.draft | not) and (.prerelease | not))
+                 | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+            | (sort_by(.tag_name | ltrimstr("v") | split(".") | map(tonumber)) | last) // empty
+            | [.tag_name, (any(.assets[]; .name == "latest-mac.yml") | tostring)] | @tsv')"
+          IFS=$'\t' read -r tag tem_mac <<< "$rel"
+          if [ "$tag" != "v$VERSAO" ]; then echo "Já saiu a $tag: ela monta o próprio Mac."; exit 0; fi
+          if [ "$tem_mac" = true ]; then echo "A v$VERSAO já tem Mac."; exit 0; fi
+          proxima=$((TENTATIVA + 1))
+          gh workflow run mac.yml --repo "$REPO" --ref "$RAMO" -f versao="$VERSAO" -f publicar=true -f tentativa="$proxima"
+          echo "Tentativa $proxima de 3 disparada para a v$VERSAO."
